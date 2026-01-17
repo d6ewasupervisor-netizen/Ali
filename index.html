@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Ali's Drive: V4 Cinematic</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+    <style>
+        body { 
+            margin: 0; background: #000; overflow: hidden; 
+            font-family: 'Press Start 2P', cursive; touch-action: none; 
+        }
+        
+        /* THE CINEMATIC BARS */
+        #cinematic-top {
+            position: absolute; top: 0; left: 0; width: 100%; height: 60px;
+            background: #000; z-index: 50; display: flex; align-items: center; justify-content: space-between;
+            padding: 0 20px; box-sizing: border-box; border-bottom: 2px solid #333;
+        }
+        #cinematic-bottom {
+            position: absolute; bottom: 0; left: 0; width: 100%; height: 80px;
+            background: #000; z-index: 50; display: flex; align-items: center; justify-content: center;
+            border-top: 2px solid #333; padding: 10px; box-sizing: border-box;
+        }
+
+        /* TEXT STYLES */
+        .hud-text { color: #fff; font-size: 10px; line-height: 1.5; }
+        .hud-highlight { color: #ffff00; }
+        #dialogue-text { color: #00ff00; font-size: 10px; text-align: center; width: 90%; }
+
+        /* THE GAME VIEW */
+        #game-container {
+            position: absolute; top: 60px; bottom: 80px; left: 0; width: 100%;
+            background: #111;
+        }
+        canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; }
+        
+        /* CRT SCANLINES (Subtle) */
+        .scanlines {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: linear-gradient(rgba(18, 16, 16, 0) 50%, rgba(0, 0, 0, 0.25) 50%);
+            background-size: 100% 4px; pointer-events: none; z-index: 10;
+        }
+
+        /* TUTORIAL OVERLAY */
+        #tutorial {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: rgba(255,255,255,0.5); font-size: 10px; text-align: center;
+            pointer-events: none; z-index: 20;
+        }
+    </style>
+</head>
+<body>
+
+<div id="cinematic-top">
+    <div class="hud-text">
+        FUEL: <span class="hud-highlight">84%</span><br>
+        CATS: <span class="hud-highlight">SAFE</span>
+    </div>
+    <div class="hud-text" style="text-align:right">
+        SPEED: <span id="speed-display" class="hud-highlight">0</span> MPH<br>
+        GEAR: <span id="gear-display">P</span>
+    </div>
+</div>
+
+<div id="game-container">
+    <canvas id="gameCanvas"></canvas>
+    <div class="scanlines"></div>
+    <div id="tutorial">
+        <div style="display:flex; gap:100px;">
+            <div>LEFT SIDE<br>SLIDE TO STEER</div>
+            <div>RIGHT SIDE<br>SLIDE UP: GAS<br>SLIDE DOWN: BRAKE</div>
+        </div>
+    </div>
+</div>
+
+<div id="cinematic-bottom">
+    <div id="dialogue-text">Initializing Radio Connection...</div>
+</div>
+
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+// --- ENGINE CONFIG ---
+const FOV = 320;
+const CAMERA_HEIGHT = 200;
+const CAMERA_DIST = 160;
+const RENDER_DISTANCE = 2500;
+
+// --- INPUT STATE (Dynamic Joysticks) ---
+// We store "virtual" inputs. 0 = neutral, -1 = left/brake, 1 = right/gas
+const controls = { steer: 0, pedal: 0 }; 
+
+// --- ASSETS (Procedural Textures) ---
+// Skybox Gradient
+let skyGradient;
+
+// --- PHYSICS ENGINE ---
+class Car {
+    constructor() {
+        this.x = 0; this.y = 0; this.z = 0;
+        this.angle = 0;
+        this.speed = 0;
+        this.velocityX = 0; this.velocityY = 0;
+        
+        // Tuning
+        this.maxSpeed = 28;
+        this.acceleration = 0.5;
+        this.friction = 0.96;
+        this.braking = 0.8;
+        this.grip = 0.12; // Slide factor
+        this.turnSpeed = 0.045;
+    }
+
+    update() {
+        // 1. INPUT HANDLING
+        if (controls.pedal > 0.1) this.speed += this.acceleration * controls.pedal;
+        else if (controls.pedal < -0.1) this.speed += this.acceleration * controls.pedal; // Brake/Reverse
+        else this.speed *= this.friction; // Coast
+
+        // 2. STEERING
+        if (Math.abs(this.speed) > 0.5) {
+            const dir = this.speed > 0 ? 1 : -1;
+            this.angle += this.turnSpeed * controls.steer * dir;
+        }
+
+        // 3. MOMENTUM & DRIFT
+        const headingX = Math.cos(this.angle) * this.speed;
+        const headingY = Math.sin(this.angle) * this.speed;
+
+        this.velocityX += (headingX - this.velocityX) * this.grip;
+        this.velocityY += (headingY - this.velocityY) * this.grip;
+
+        this.x += this.velocityX;
+        this.y += this.velocityY;
+
+        // 4. SUSPENSION
+        if (Math.abs(this.speed) > 2) {
+            this.z = Math.sin(Date.now() / 60) * (Math.abs(this.speed) * 0.15);
+        } else {
+            this.z = 0;
+        }
+    }
+}
+
+// --- WORLD GENERATION ---
+const worldObjects = [];
+// Generate Mountains (Far parallax objects)
+for(let i=0; i<10; i++) {
+    worldObjects.push({ type: 'mountain', x: (Math.random()-0.5)*8000, y: 3000 + Math.random()*2000, w: 1000, h: 800 });
+}
+// Generate Trees/Zombies
+for(let i=0; i<40; i++) {
+    worldObjects.push({ type: 'tree', x: (Math.random()-0.5)*4000, y: (Math.random()-0.5)*4000, w: 60, h: 120 });
+}
+for(let i=0; i<15; i++) {
+    worldObjects.push({ type: 'zombie', x: (Math.random()-0.5)*3000, y: (Math.random()-0.5)*3000, w: 40, h: 80 });
+}
+
+const player = new Car();
+
+// --- RENDERING (Mode 7 + Lighting) ---
+function project(pX, pY, pZ, camX, camY, camZ, camAngle) {
+    let rx = pX - camX;
+    let ry = pY - camY;
+    
+    const cos = Math.cos(-camAngle - Math.PI/2);
+    const sin = Math.sin(-camAngle - Math.PI/2);
+    
+    let x2 = rx * cos - ry * sin;
+    let y2 = rx * sin + ry * cos; // Depth
+    
+    if (y2 <= 1) return null;
+
+    let scale = FOV / y2;
+    let screenX = (x2 * scale) + (canvas.width / 2);
+    let screenY = ((pZ - camZ) * scale) + (canvas.height / 2);
+    
+    return { x: screenX, y: screenY, scale: scale, depth: y2 };
+}
+
+function drawCar(cx, cy) {
+    ctx.save();
+    ctx.translate(cx, cy);
+
+    // Calculate Drift Lean
+    const moveAngle = Math.atan2(player.velocityY, player.velocityX);
+    let driftDelta = player.angle - moveAngle;
+    while (driftDelta > Math.PI) driftDelta -= Math.PI*2;
+    while (driftDelta < -Math.PI) driftDelta += Math.PI*2;
+    ctx.rotate(driftDelta * 8 * 0.1); 
+
+    const w = 140; const h = 90;
+
+    // 1. Shadow (Soft)
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.beginPath(); ctx.ellipse(0, 20, w/2 + 10, h/3, 0, 0, Math.PI*2); ctx.fill();
+
+    // 2. Tires
+    ctx.fillStyle = '#111';
+    ctx.fillRect(-w/2, 25, 35, 35); ctx.fillRect(w/2 - 35, 25, 35, 35);
+
+    // 3. Body (Gradient Shading)
+    const bodyGrad = ctx.createLinearGradient(-w/2, -h, w/2, 0);
+    bodyGrad.addColorStop(0, '#ff3399'); // Darker Pink
+    bodyGrad.addColorStop(0.5, '#ff8ec7'); // Highlight
+    bodyGrad.addColorStop(1, '#ff3399');
+    
+    ctx.fillStyle = bodyGrad;
+    ctx.beginPath(); ctx.roundRect(-w/2, -h + 10, w, h-10, 20); ctx.fill();
+
+    // 4. Bumper/Trim
+    ctx.fillStyle = '#ddd';
+    ctx.fillRect(-w/2 - 2, -10, w + 4, 15);
+
+    // 5. Interior
+    ctx.fillStyle = '#4a2c2c';
+    ctx.beginPath(); ctx.roundRect(-w/2 + 15, -h + 30, w-30, 40, 10); ctx.fill();
+
+    // 6. Mya & Gracie
+    ctx.fillStyle = '#3d2b1f'; ctx.beginPath(); ctx.arc(-25, -h + 55, 14, 0, Math.PI*2); ctx.fill(); // Mya
+    ctx.fillStyle = '#ffaa00'; ctx.beginPath(); ctx.arc(25, -h + 55, 14, 0, Math.PI*2); ctx.fill(); // Gracie
+
+    // 7. Headlights (Light Cones)
+    // We draw these "behind" the world usually, but for this 2.5D view, we draw them on top with blending
+    ctx.globalCompositeOperation = 'screen';
+    const lightGrad = ctx.createLinearGradient(0, -20, 0, -300);
+    lightGrad.addColorStop(0, 'rgba(255, 255, 200, 0.4)');
+    lightGrad.addColorStop(1, 'rgba(255, 255, 200, 0)');
+    
+    ctx.fillStyle = lightGrad;
+    ctx.beginPath(); ctx.moveTo(-35, -20); ctx.lineTo(-100, -300); ctx.lineTo(20, -300); ctx.fill(); // Left Beam
+    ctx.beginPath(); ctx.moveTo(35, -20); ctx.lineTo(100, -300); ctx.lineTo(-20, -300); ctx.fill(); // Right Beam
+    ctx.globalCompositeOperation = 'source-over';
+
+    // 8. Brake Lights
+    if (controls.pedal < -0.1) {
+        ctx.fillStyle = '#ff0000'; ctx.shadowBlur = 25; ctx.shadowColor = 'red';
+        ctx.fillRect(-w/2 + 5, -15, 25, 10); ctx.fillRect(w/2 - 30, -15, 25, 10);
+        ctx.shadowBlur = 0;
+    }
+
+    ctx.restore();
+}
+
+function drawWorld() {
+    // Sky
+    skyGradient = ctx.createLinearGradient(0, 0, 0, canvas.height/2);
+    skyGradient.addColorStop(0, '#0a0a2a'); // Deep Blue
+    skyGradient.addColorStop(1, '#663399'); // Sunset Purple
+    ctx.fillStyle = skyGradient;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Ground (Horizon)
+    const horizonY = canvas.height / 2 + player.z;
+    const groundGrad = ctx.createLinearGradient(0, horizonY, 0, canvas.height);
+    groundGrad.addColorStop(0, '#1a051a'); // Distant dark
+    groundGrad.addColorStop(1, '#2d1a0a'); // Near dirt
+    ctx.fillStyle = groundGrad;
+    ctx.fillRect(0, horizonY, canvas.width, canvas.height - horizonY);
+
+    // Render 3D Objects
+    const camX = player.x - Math.cos(player.angle) * CAMERA_DIST;
+    const camY = player.y - Math.sin(player.angle) * CAMERA_DIST;
+    const camZ = CAMERA_HEIGHT;
+
+    let visibleObjs = worldObjects.map(obj => {
+        return { obj, proj: project(obj.x, obj.y, 0, camX, camY, camZ, player.angle) };
+    }).filter(i => i.proj && i.proj.depth < RENDER_DISTANCE);
+
+    visibleObjs.sort((a, b) => b.proj.depth - a.proj.depth);
+
+    visibleObjs.forEach(item => {
+        const { obj, proj } = item;
+        const s = obj.w * proj.scale;
+        
+        if (obj.type === 'tree') {
+            ctx.fillStyle = '#1a331a'; // Trunk
+            ctx.fillRect(proj.x - s/4, proj.y - s*2, s/2, s*2);
+            ctx.fillStyle = '#2d4c1e'; // Leaves
+            ctx.beginPath(); ctx.moveTo(proj.x - s, proj.y - s); ctx.lineTo(proj.x, proj.y - s*3); ctx.lineTo(proj.x + s, proj.y - s); ctx.fill();
+        } 
+        else if (obj.type === 'zombie') {
+            const dist = Math.hypot(obj.x - player.x, obj.y - player.y);
+            const stunned = dist < 350;
+            ctx.fillStyle = stunned ? '#fff' : '#446644';
+            ctx.beginPath(); ctx.arc(proj.x, proj.y - s, s/2, 0, Math.PI*2); ctx.fill();
+            ctx.fillRect(proj.x - s/3, proj.y - s, s/1.5, s);
+            if(stunned) {
+                ctx.fillStyle = 'red'; ctx.font = `bold ${s}px sans-serif`; ctx.fillText("♥", proj.x - s/3, proj.y - s*1.2);
+            }
+        }
+    });
+
+    // Draw Player
+    drawCar(canvas.width/2, canvas.height - 120 - player.z);
+}
+
+// --- MAIN LOOP ---
+function loop() {
+    canvas.width = document.getElementById('game-container').offsetWidth;
+    canvas.height = document.getElementById('game-container').offsetHeight;
+
+    player.update();
+    drawWorld();
+    
+    // Update Top Bar
+    document.getElementById('speed-display').innerText = Math.floor(Math.abs(player.speed) * 3);
+    document.getElementById('gear-display').innerText = player.speed > 0.5 ? "D" : (player.speed < -0.5 ? "R" : "P");
+
+    requestAnimationFrame(loop);
+}
+
+// --- TOUCH CONTROLS (INVISIBLE) ---
+const touchSurface = document.getElementById('game-container');
+let startX = 0; let startY = 0;
+
+touchSurface.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    for (let i = 0; i < e.touches.length; i++) {
+        const t = e.touches[i];
+        const halfWidth = window.innerWidth / 2;
+        
+        if (t.clientX < halfWidth) {
+            // Left Side: Steering
+            startX = t.clientX; // Reset center logic
+        } else {
+            // Right Side: Pedal
+            startY = t.clientY;
+        }
+    }
+});
+
+touchSurface.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    for (let i = 0; i < e.touches.length; i++) {
+        const t = e.touches[i];
+        const halfWidth = window.innerWidth / 2;
+        
+        if (t.clientX < halfWidth) {
+            // Steer: Calculate diff from touch start
+            let diff = t.clientX - startX;
+            controls.steer = Math.max(-1, Math.min(1, diff / 50)); // Sensitivity
+        } else {
+            // Pedal: Up is Gas, Down is Brake
+            let diff = startY - t.clientY; // Invert Y (Up is negative)
+            controls.pedal = Math.max(-1, Math.min(1, diff / 50));
+        }
+    }
+});
+
+touchSurface.addEventListener('touchend', (e) => {
+    e.preventDefault();
+    // Simplified Reset (resets all if any finger lifts - okay for prototype)
+    controls.steer = 0;
+    controls.pedal = 0;
+});
+
+// KEYBOARD FALLBACK
+window.addEventListener('keydown', e => {
+    if(e.key==='ArrowLeft') controls.steer = -1;
+    if(e.key==='ArrowRight') controls.steer = 1;
+    if(e.key==='ArrowUp') controls.pedal = 1;
+    if(e.key==='ArrowDown') controls.pedal = -1;
+});
+window.addEventListener('keyup', e => {
+    controls.steer = 0; controls.pedal = 0;
+});
+
+// DIALOGUE SEQUENCE
+const lines = [
+    "DAD: (Radio static) ...Ali? Do you copy?",
+    "ALI: Dad! I'm here. The car feels... sturdy.",
+    "DAD: Good. Keep it steady. Watch your speed.",
+    "GRACIE: *Meow!* (Points left toward the exit)"
+];
+let lineIdx = 0;
+setInterval(() => {
+    if(lineIdx < lines.length) {
+        document.getElementById('dialogue-text').innerText = lines[lineIdx];
+        lineIdx++;
+    }
+}, 4000);
+
+loop();
+</script>
+</body>
+</html>
