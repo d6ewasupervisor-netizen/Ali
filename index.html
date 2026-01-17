@@ -46,6 +46,28 @@
             position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
             color: rgba(255,255,255,0.5); font-size: 10px; text-align: center;
             pointer-events: none; z-index: 20;
+            transition: opacity 0.5s;
+        }
+        
+        /* GAME OVER OVERLAY */
+        #game-over {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.9); z-index: 100; display: none;
+            flex-direction: column; align-items: center; justify-content: center;
+            color: #fff; font-size: 14px; text-align: center;
+        }
+        #game-over.show { display: flex; }
+        #restart-btn {
+            margin-top: 20px; padding: 15px 30px; background: #ff3399;
+            border: 2px solid #fff; color: #fff; font-family: 'Press Start 2P', cursive;
+            font-size: 10px; cursor: pointer; transition: background 0.2s;
+        }
+        #restart-btn:hover { background: #ff8ec7; }
+        
+        /* SCORE DISPLAY */
+        #score-display {
+            position: absolute; top: 70px; left: 50%; transform: translateX(-50%);
+            color: #ffff00; font-size: 12px; z-index: 30; pointer-events: none;
         }
     </style>
 </head>
@@ -53,14 +75,15 @@
 
 <div id="cinematic-top">
     <div class="hud-text">
-        FUEL: <span class="hud-highlight">84%</span><br>
-        CATS: <span class="hud-highlight">SAFE</span>
+        FUEL: <span id="fuel-display" class="hud-highlight">84%</span><br>
+        CATS: <span id="cats-status" class="hud-highlight">SAFE</span>
     </div>
     <div class="hud-text" style="text-align:right">
         SPEED: <span id="speed-display" class="hud-highlight">0</span> MPH<br>
         GEAR: <span id="gear-display">P</span>
     </div>
 </div>
+<div id="score-display">SCORE: <span id="score-value">0</span> | DISTANCE: <span id="distance-value">0</span>m</div>
 
 <div id="game-container">
     <canvas id="gameCanvas"></canvas>
@@ -77,6 +100,15 @@
     <div id="dialogue-text">Initializing Radio Connection...</div>
 </div>
 
+<div id="game-over">
+    <div style="font-size: 18px; margin-bottom: 20px;">GAME OVER</div>
+    <div id="game-over-reason" style="margin-bottom: 10px;"></div>
+    <div>FINAL SCORE: <span id="final-score">0</span></div>
+    <div>DISTANCE TRAVELED: <span id="final-distance">0</span>m</div>
+    <div>ZOMBIES STUNNED: <span id="final-zombies">0</span></div>
+    <button id="restart-btn" onclick="restartGame()">RESTART</button>
+</div>
+
 <script>
 const canvas = document.getElementById('gameCanvas');
 const ctx = canvas.getContext('2d');
@@ -91,9 +123,57 @@ const RENDER_DISTANCE = 2500;
 // We store "virtual" inputs. 0 = neutral, -1 = left/brake, 1 = right/gas
 const controls = { steer: 0, pedal: 0 }; 
 
+// --- GAME STATE ---
+let gameState = {
+    fuel: 84,
+    score: 0,
+    distance: 0,
+    zombiesStunned: 0,
+    gameOver: false,
+    crashed: false,
+    catsSafe: true
+};
+
 // --- ASSETS (Procedural Textures) ---
 // Skybox Gradient
 let skyGradient;
+
+// --- AUDIO SYSTEM ---
+const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+function playTone(freq, duration, type = 'sine', volume = 0.1) {
+    const oscillator = audioContext.createOscillator();
+    const gainNode = audioContext.createGain();
+    oscillator.connect(gainNode);
+    gainNode.connect(audioContext.destination);
+    oscillator.frequency.value = freq;
+    oscillator.type = type;
+    gainNode.gain.setValueAtTime(volume, audioContext.currentTime);
+    gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + duration);
+    oscillator.start(audioContext.currentTime);
+    oscillator.stop(audioContext.currentTime + duration);
+}
+
+function playSound(type) {
+    switch(type) {
+        case 'engine':
+            playTone(80 + Math.abs(player.speed) * 2, 0.1, 'sawtooth', 0.05);
+            break;
+        case 'crash':
+            playTone(100, 0.3, 'square', 0.3);
+            setTimeout(() => playTone(80, 0.2, 'square', 0.2), 100);
+            break;
+        case 'fuel':
+            playTone(400, 0.2, 'sine', 0.2);
+            setTimeout(() => playTone(600, 0.2, 'sine', 0.2), 100);
+            break;
+        case 'zombie':
+            playTone(200, 0.15, 'square', 0.15);
+            setTimeout(() => playTone(300, 0.15, 'square', 0.15), 50);
+            break;
+    }
+}
+
+let lastEngineSound = 0;
 
 // --- PHYSICS ENGINE ---
 class Car {
@@ -113,10 +193,14 @@ class Car {
     }
 
     update() {
+        if (gameState.gameOver) return;
+        
         // 1. INPUT HANDLING
         if (controls.pedal > 0.1) this.speed += this.acceleration * controls.pedal;
         else if (controls.pedal < -0.1) this.speed += this.acceleration * controls.pedal; // Brake/Reverse
         else this.speed *= this.friction; // Coast
+        
+        this.speed = Math.max(-this.maxSpeed * 0.5, Math.min(this.maxSpeed, this.speed));
 
         // 2. STEERING
         if (Math.abs(this.speed) > 0.5) {
@@ -140,6 +224,15 @@ class Car {
         } else {
             this.z = 0;
         }
+        
+        // 5. FUEL CONSUMPTION
+        if (Math.abs(this.speed) > 0.1) {
+            gameState.fuel -= (Math.abs(this.speed) / this.maxSpeed) * 0.02;
+            gameState.fuel = Math.max(0, gameState.fuel);
+        }
+        
+        // 6. DISTANCE TRACKING
+        gameState.distance += Math.abs(this.speed) * 0.1;
     }
 }
 
@@ -149,12 +242,32 @@ const worldObjects = [];
 for(let i=0; i<10; i++) {
     worldObjects.push({ type: 'mountain', x: (Math.random()-0.5)*8000, y: 3000 + Math.random()*2000, w: 1000, h: 800 });
 }
-// Generate Trees/Zombies
+// Generate Trees/Zombies/Fuel Cans
 for(let i=0; i<40; i++) {
     worldObjects.push({ type: 'tree', x: (Math.random()-0.5)*4000, y: (Math.random()-0.5)*4000, w: 60, h: 120 });
 }
 for(let i=0; i<15; i++) {
-    worldObjects.push({ type: 'zombie', x: (Math.random()-0.5)*3000, y: (Math.random()-0.5)*3000, w: 40, h: 80 });
+    worldObjects.push({ 
+        type: 'zombie', 
+        x: (Math.random()-0.5)*3000, 
+        y: (Math.random()-0.5)*3000, 
+        w: 40, 
+        h: 80,
+        stunned: false,
+        stunnedTime: 0,
+        speed: 0.3 + Math.random() * 0.2
+    });
+}
+// Generate Fuel Cans
+for(let i=0; i<20; i++) {
+    worldObjects.push({ 
+        type: 'fuel', 
+        x: (Math.random()-0.5)*5000, 
+        y: (Math.random()-0.5)*5000, 
+        w: 30, 
+        h: 40,
+        collected: false
+    });
 }
 
 const player = new Car();
@@ -251,13 +364,31 @@ function drawWorld() {
     ctx.fillStyle = skyGradient;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    // Ground (Horizon)
+    // Ground (Horizon) with Road Texture
     const horizonY = canvas.height / 2 + player.z;
     const groundGrad = ctx.createLinearGradient(0, horizonY, 0, canvas.height);
     groundGrad.addColorStop(0, '#1a051a'); // Distant dark
     groundGrad.addColorStop(1, '#2d1a0a'); // Near dirt
     ctx.fillStyle = groundGrad;
     ctx.fillRect(0, horizonY, canvas.width, canvas.height - horizonY);
+    
+    // Road Texture (Center Lane)
+    const roadWidth = canvas.width * 0.4;
+    const roadCenterX = canvas.width / 2;
+    ctx.fillStyle = 'rgba(50, 50, 50, 0.3)';
+    ctx.fillRect(roadCenterX - roadWidth/2, horizonY, roadWidth, canvas.height - horizonY);
+    
+    // Road Lines (Perspective)
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 20; i++) {
+        const y = horizonY + (canvas.height - horizonY) * (i / 20);
+        const lineWidth = roadWidth * (1 - (y - horizonY) / (canvas.height - horizonY) * 0.3);
+        ctx.beginPath();
+        ctx.moveTo(roadCenterX - lineWidth/2, y);
+        ctx.lineTo(roadCenterX + lineWidth/2, y);
+        ctx.stroke();
+    }
 
     // Render 3D Objects
     const camX = player.x - Math.cos(player.angle) * CAMERA_DIST;
@@ -275,6 +406,15 @@ function drawWorld() {
         const s = obj.w * proj.scale;
         
         if (obj.type === 'tree') {
+            // Check collision
+            const dist = Math.hypot(obj.x - player.x, obj.y - player.y);
+            if (dist < 80 && !gameState.gameOver) {
+                gameState.crashed = true;
+                gameState.catsSafe = false;
+                playSound('crash');
+                endGame('CRASHED INTO TREE!');
+            }
+            
             ctx.fillStyle = '#1a331a'; // Trunk
             ctx.fillRect(proj.x - s/4, proj.y - s*2, s/2, s*2);
             ctx.fillStyle = '#2d4c1e'; // Leaves
@@ -282,12 +422,67 @@ function drawWorld() {
         } 
         else if (obj.type === 'zombie') {
             const dist = Math.hypot(obj.x - player.x, obj.y - player.y);
-            const stunned = dist < 350;
-            ctx.fillStyle = stunned ? '#fff' : '#446644';
+            
+            // Zombie AI - Move toward player
+            if (!obj.stunned && dist < 800 && dist > 50) {
+                const angleToPlayer = Math.atan2(player.y - obj.y, player.x - obj.x);
+                obj.x += Math.cos(angleToPlayer) * obj.speed;
+                obj.y += Math.sin(angleToPlayer) * obj.speed;
+            }
+            
+            // Stun zombies with headlights
+            if (dist < 350 && !obj.stunned) {
+                obj.stunned = true;
+                obj.stunnedTime = Date.now();
+                gameState.zombiesStunned++;
+                gameState.score += 100;
+                playSound('zombie');
+            }
+            
+            // Unstun after 5 seconds
+            if (obj.stunned && Date.now() - obj.stunnedTime > 5000) {
+                obj.stunned = false;
+            }
+            
+            // Collision with zombie
+            if (dist < 60 && !obj.stunned && !gameState.gameOver) {
+                gameState.crashed = true;
+                gameState.catsSafe = false;
+                playSound('crash');
+                endGame('HIT BY ZOMBIE!');
+            }
+            
+            ctx.fillStyle = obj.stunned ? '#fff' : '#446644';
             ctx.beginPath(); ctx.arc(proj.x, proj.y - s, s/2, 0, Math.PI*2); ctx.fill();
             ctx.fillRect(proj.x - s/3, proj.y - s, s/1.5, s);
-            if(stunned) {
+            if(obj.stunned) {
                 ctx.fillStyle = 'red'; ctx.font = `bold ${s}px sans-serif`; ctx.fillText("♥", proj.x - s/3, proj.y - s*1.2);
+            }
+        }
+        else if (obj.type === 'fuel') {
+            if (!obj.collected) {
+                const dist = Math.hypot(obj.x - player.x, obj.y - player.y);
+                
+                // Collect fuel can
+                if (dist < 50) {
+                    obj.collected = true;
+                    gameState.fuel = Math.min(100, gameState.fuel + 25);
+                    gameState.score += 50;
+                    playSound('fuel');
+                }
+                
+                // Draw fuel can
+                ctx.fillStyle = '#ffaa00';
+                ctx.fillRect(proj.x - s/2, proj.y - s*1.5, s, s*1.5);
+                ctx.fillStyle = '#ff6600';
+                ctx.fillRect(proj.x - s/3, proj.y - s*1.5, s*0.66, s);
+                // Handle
+                ctx.strokeStyle = '#ffaa00';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.moveTo(proj.x - s/2, proj.y - s*1.5);
+                ctx.lineTo(proj.x - s/2 - 5, proj.y - s*1.8);
+                ctx.stroke();
             }
         }
     });
@@ -296,20 +491,98 @@ function drawWorld() {
     drawCar(canvas.width/2, canvas.height - 120 - player.z);
 }
 
+// --- GAME FUNCTIONS ---
+function endGame(reason) {
+    gameState.gameOver = true;
+    document.getElementById('game-over-reason').innerText = reason;
+    document.getElementById('final-score').innerText = gameState.score;
+    document.getElementById('final-distance').innerText = Math.floor(gameState.distance);
+    document.getElementById('final-zombies').innerText = gameState.zombiesStunned;
+    document.getElementById('game-over').classList.add('show');
+    document.getElementById('tutorial').style.opacity = '0';
+}
+
+function restartGame() {
+    // Reset game state
+    gameState = {
+        fuel: 84,
+        score: 0,
+        distance: 0,
+        zombiesStunned: 0,
+        gameOver: false,
+        crashed: false,
+        catsSafe: true
+    };
+    
+    // Reset player
+    player.x = 0;
+    player.y = 0;
+    player.z = 0;
+    player.angle = 0;
+    player.speed = 0;
+    player.velocityX = 0;
+    player.velocityY = 0;
+    
+    // Reset world objects
+    worldObjects.forEach(obj => {
+        if (obj.type === 'zombie') {
+            obj.stunned = false;
+            obj.stunnedTime = 0;
+        }
+        if (obj.type === 'fuel') {
+            obj.collected = false;
+        }
+    });
+    
+    // Reset dialogue
+    lineIdx = 0;
+    
+    // Hide game over
+    document.getElementById('game-over').classList.remove('show');
+    document.getElementById('tutorial').style.opacity = '1';
+}
+
 // --- MAIN LOOP ---
 function loop() {
     canvas.width = document.getElementById('game-container').offsetWidth;
     canvas.height = document.getElementById('game-container').offsetHeight;
 
     player.update();
+    
+    // Check fuel depletion
+    if (gameState.fuel <= 0 && !gameState.gameOver) {
+        playSound('crash');
+        endGame('OUT OF FUEL!');
+    }
+    
+    // Engine sound
+    if (Math.abs(player.speed) > 0.5 && Date.now() - lastEngineSound > 100) {
+        playSound('engine');
+        lastEngineSound = Date.now();
+    }
+    
+    // Update score based on distance
+    gameState.score += Math.abs(player.speed) * 0.01;
+    
     drawWorld();
     
-    // Update Top Bar
+    // Update HUD
     document.getElementById('speed-display').innerText = Math.floor(Math.abs(player.speed) * 3);
     document.getElementById('gear-display').innerText = player.speed > 0.5 ? "D" : (player.speed < -0.5 ? "R" : "P");
+    document.getElementById('fuel-display').innerText = Math.floor(gameState.fuel) + '%';
+    document.getElementById('cats-status').innerText = gameState.catsSafe ? 'SAFE' : 'DANGER!';
+    document.getElementById('score-value').innerText = Math.floor(gameState.score);
+    document.getElementById('distance-value').innerText = Math.floor(gameState.distance);
+    
+    // Hide tutorial after 3 seconds
+    if (Date.now() - startTime > 3000) {
+        document.getElementById('tutorial').style.opacity = '0';
+    }
 
     requestAnimationFrame(loop);
 }
+
+const startTime = Date.now();
 
 // --- TOUCH CONTROLS (INVISIBLE) ---
 const touchSurface = document.getElementById('game-container');
@@ -372,11 +645,13 @@ const lines = [
     "DAD: (Radio static) ...Ali? Do you copy?",
     "ALI: Dad! I'm here. The car feels... sturdy.",
     "DAD: Good. Keep it steady. Watch your speed.",
-    "GRACIE: *Meow!* (Points left toward the exit)"
+    "GRACIE: *Meow!* (Points left toward the exit)",
+    "DAD: Watch your fuel gauge! And avoid those zombies!",
+    "ALI: Got it! I see some fuel cans out there..."
 ];
 let lineIdx = 0;
 setInterval(() => {
-    if(lineIdx < lines.length) {
+    if(lineIdx < lines.length && !gameState.gameOver) {
         document.getElementById('dialogue-text').innerText = lines[lineIdx];
         lineIdx++;
     }
